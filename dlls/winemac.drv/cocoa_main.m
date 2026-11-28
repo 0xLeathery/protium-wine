@@ -25,6 +25,8 @@
 #include <dlfcn.h>
 #include <mach-o/getsect.h>
 #include <mach-o/loader.h>
+#import <QuartzCore/QuartzCore.h>
+#include <objc/runtime.h>
 #endif
 
 #include "macdrv_cocoa.h"
@@ -131,13 +133,53 @@ static void load_overlay(const char *path)
  * there. The mode has nothing in it, so the run loop returns at once.
  * WINE_STEAM_OVERLAY_ANNOUNCE=0 leaves the call out.
  */
+/* WINE_STEAM_OVERLAY_TRACE=<seconds>: for that long, a line in the log whenever what the overlay
+ * library has to go by to find the game on the screen changes. The library looks through the
+ * application's visible windows for the one whose content view, or a view right under it, has
+ * the layer it draws into, and failing that takes the widest visible window's content. */
+static void overlay_trace_windows(int left)
+{
+    static char last[2048];
+    char now[2048] = "";
+    size_t used = 0;
+
+    for (NSWindow *window in [NSApp windows])
+    {
+        NSView *content = [window contentView];
+        NSRect rect = content ? [window convertRectToScreen:[content convertRect:[content bounds] toView:nil]] : NSZeroRect;
+        int metal = 0;
+
+        if (rect.size.width <= 1 && ![window isVisible]) continue;      /* helper windows of a pixel */
+        for (NSView *view in [content subviews])
+            for (NSView *inner in [view subviews])
+                if ([[inner layer] isKindOfClass:[CAMetalLayer class]]) metal = 2;
+        for (NSView *view in [content subviews])
+            if ([[view layer] isKindOfClass:[CAMetalLayer class]]) metal = 1;
+        used += snprintf(now + used, sizeof(now) - used, " [%s visible %d, level %ld, content at %.0f,%.0f %.0fx%.0f%s]",
+                         class_getName(object_getClass(window)), (int)[window isVisible], (long)[window level],
+                         rect.origin.x, rect.origin.y, rect.size.width, rect.size.height,
+                         metal == 1 ? ", Metal layer on a view under the content view" :
+                         metal == 2 ? ", Metal layer two views under the content view" : "");
+        if (used >= sizeof(now) - 1) break;
+    }
+    if (strcmp(now, last))
+    {
+        strcpy(last, now);
+        fprintf(stderr, "Overlay: windows:%s\n", now[0] ? now : " none");
+    }
+    if (left > 1)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ overlay_trace_windows(left - 1); });
+}
+
 void macdrv_overlay_first_view(void)
 {
     static BOOL done;
     const char *env;
 
-    if (done || !overlay_run_in_mode) return;
+    if (done || !overlay_result.loaded) return;
     done = TRUE;
+    if ((env = getenv("WINE_STEAM_OVERLAY_TRACE")) && atoi(env) > 0) overlay_trace_windows(atoi(env));
+    if (!overlay_run_in_mode) return;
     if ((env = getenv("WINE_STEAM_OVERLAY_ANNOUNCE")) && !atoi(env)) return;
     overlay_run_in_mode(CFSTR("WineSteamOverlayStart"), 0, false);
 }
