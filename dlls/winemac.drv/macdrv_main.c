@@ -25,6 +25,9 @@
 #endif
 
 #include "config.h"
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <unistd.h>
+#endif
 
 #include <Security/AuthSession.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
@@ -458,6 +461,54 @@ static void load_strings(struct localized_string *str)
 }
 
 
+#if defined(__APPLE__) && defined(__aarch64__)
+/***********************************************************************
+ *              overlay_for_process
+ *
+ * The path of Steam's overlay library when this program is to carry it (see cocoa_main.m).
+ * WINE_STEAM_OVERLAY names the library and WINE_STEAM_OVERLAY_DIR, a Windows path, the folder
+ * the program has to be in: the game's (not set: any folder). Wine's own programs never carry
+ * it: explorer.exe and the like show no game.
+ */
+static const char *overlay_for_process(void)
+{
+    static const WCHAR windowsW[] = {'C',':','\\','w','i','n','d','o','w','s','\\',0};
+    const char *library = getenv("WINE_STEAM_OVERLAY"), *dir = getenv("WINE_STEAM_OVERLAY_DIR");
+    const WCHAR *image = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer;
+    WCHAR dirW[1024];
+    DWORD len;
+
+    if (!library || !library[0] || !image) return NULL;
+    if (!wcsnicmp(image, windowsW, ARRAY_SIZE(windowsW) - 1)) return NULL;
+    if (dir && dir[0])
+    {
+        len = ntdll_umbstowcs(dir, strlen(dir), dirW, ARRAY_SIZE(dirW));
+        if (!len || len >= ARRAY_SIZE(dirW) || wcsnicmp(image, dirW, len)) return NULL;
+    }
+    return library;
+}
+
+/* one line in the game's log on what became of the library, for a process that was to carry it */
+static void overlay_say(const struct macdrv_overlay_result *result)
+{
+    const WCHAR *image = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer, *p;
+    char program[128] = "?", line[512];
+    int len;
+
+    if ((p = wcsrchr(image, '\\'))) image = p + 1;
+    ntdll_wcstoumbs(image, lstrlenW(image) + 1, program, sizeof(program), FALSE);
+    program[sizeof(program) - 1] = 0;
+    if (result->loaded)
+        len = snprintf(line, sizeof(line), "Overlay: (%s, pid %d): Valve's library loaded in %d ms, %d of 3 hooks\n",
+                       program, (int)getpid(), result->ms, result->hooks);
+    else
+        len = snprintf(line, sizeof(line), "Overlay: (%s, pid %d): Valve's library not loaded: %s\n",
+                       program, (int)getpid(), result->error[0] ? result->error : "the app did not start in time");
+    if (len > 0 && len < (int)sizeof(line)) write(2, line, len);
+}
+
+
+#endif
 /***********************************************************************
  *              macdrv_init
  */
@@ -479,11 +530,26 @@ static NTSTATUS macdrv_init(void *arg)
     load_strings(params->strings);
 
     macdrv_err_on = ERR_ON(macdrv);
+#if defined(__APPLE__) && defined(__aarch64__)
+    {
+        struct macdrv_overlay_result overlay = {0};
+        const char *library = overlay_for_process();
+        int failed = macdrv_start_cocoa_app(NtGetTickCount(), library, &overlay);
+
+        if (library) overlay_say(&overlay);
+        if (failed)
+        {
+            ERR("Failed to start Cocoa app main loop\n");
+            return STATUS_UNSUCCESSFUL;
+        }
+    }
+#else
     if (macdrv_start_cocoa_app(NtGetTickCount()))
     {
         ERR("Failed to start Cocoa app main loop\n");
         return STATUS_UNSUCCESSFUL;
     }
+#endif
 
     init_user_driver();
     return STATUS_SUCCESS;

@@ -21,6 +21,11 @@
 #import <AppKit/AppKit.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <dlfcn.h>
+#include <mach-o/getsect.h>
+#include <mach-o/loader.h>
+#endif
 
 #include "macdrv_cocoa.h"
 #import "cocoa_app.h"
@@ -42,9 +47,103 @@ struct cocoa_app_startup_info {
     unsigned long long  tickcount;
     uint64_t            uptime_ns;
     BOOL                success;
+#if defined(__APPLE__) && defined(__aarch64__)
+    const char*         overlay;
+#endif
 };
 
 
+#if defined(__APPLE__) && defined(__aarch64__)
+/* Steam's overlay library for Mac Steam (gameoverlayrenderer.dylib, Valve's).
+ *
+ * Steam injects it into a native game as the game starts. Nothing can be injected into a process
+ * of ours (the loader is signed with the hardened runtime), so, as Proton's Wine does on Linux,
+ * the library is loaded here: on the main thread, before the application object is made, which is
+ * where an injected library is loaded too. The order matters. As it loads, the library hooks
+ * NSApplication's init, and it puts its hooks on Metal's present calls from that hook: loaded any
+ * later, it never draws.
+ *
+ * For an injected library dyld also replaces C functions, which a library loaded with dlopen()
+ * does not get. The library's table of them (its __interpose section: pairs of a replacement and
+ * the function it replaces) is read here, and this driver calls the three that matter itself:
+ *   CGAssociateMouseAndMouseCursorPosition and CGWarpMouseCursorPosition (macdrv_associate_mouse,
+ *     macdrv_warp_mouse): the library frees the pointer when its overlay opens and puts things
+ *     back when it closes, and for that it has to know what the game last asked for;
+ *   CFRunLoopRunInMode (macdrv_overlay_first_view): the library's one-time start-up, which a
+ *     native game sets off the first time it runs a run loop.
+ * macos/tests/overlay_probe.m in Protium's tree checks all of this against a copy of the library.
+ */
+struct replaced_function
+{
+    const void *replacement;
+    const void *replacee;
+};
+
+CGError (*macdrv_associate_mouse)(boolean_t connected) = CGAssociateMouseAndMouseCursorPosition;
+CGError (*macdrv_warp_mouse)(CGPoint point) = CGWarpMouseCursorPosition;
+static SInt32 (*overlay_run_in_mode)(CFStringRef mode, CFTimeInterval seconds, Boolean return_after_source_handled);
+static struct macdrv_overlay_result overlay_result;
+
+static void load_overlay(const char *path)
+{
+    const struct replaced_function *table = NULL;
+    unsigned long size = 0, i;
+    uint64_t start = mach_absolute_time();
+    mach_timebase_info_data_t timebase;
+    Dl_info info;
+    void *handle, *symbol;
+
+    if (!(handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL)))
+    {
+        const char *error = dlerror();
+        snprintf(overlay_result.error, sizeof(overlay_result.error), "%s", error ? error : "dlopen gave no reason");
+        return;
+    }
+    mach_timebase_info(&timebase);
+    overlay_result.ms = (mach_absolute_time() - start) * timebase.numer / timebase.denom / 1000000;
+    overlay_result.loaded = 1;
+
+    if ((symbol = dlsym(handle, "IsOverlayEnabled")) && dladdr(symbol, &info) && info.dli_fbase)
+    {
+        const struct mach_header_64 *header = info.dli_fbase;
+        table = (const struct replaced_function *)getsectiondata(header, "__DATA", "__interpose", &size);
+        if (!table) table = (const struct replaced_function *)getsectiondata(header, "__DATA_CONST", "__interpose", &size);
+    }
+    for (i = 0; table && i < size / sizeof(*table); i++)
+    {
+        if (!table[i].replacement) continue;
+        if (table[i].replacee == (const void *)CGAssociateMouseAndMouseCursorPosition)
+            macdrv_associate_mouse = (CGError (*)(boolean_t))table[i].replacement;
+        else if (table[i].replacee == (const void *)CGWarpMouseCursorPosition)
+            macdrv_warp_mouse = (CGError (*)(CGPoint))table[i].replacement;
+        else if (table[i].replacee == (const void *)CFRunLoopRunInMode)
+            overlay_run_in_mode = (SInt32 (*)(CFStringRef, CFTimeInterval, Boolean))table[i].replacement;
+        else continue;
+        overlay_result.hooks++;
+    }
+}
+
+/***********************************************************************
+ *              macdrv_overlay_first_view
+ *
+ * Has the overlay library do its one-time start-up. Called on the main thread before a process
+ * makes its first Metal view, so that only a program that shows pictures tells Steam it is
+ * there. The mode has nothing in it, so the run loop returns at once.
+ * WINE_STEAM_OVERLAY_ANNOUNCE=0 leaves the call out.
+ */
+void macdrv_overlay_first_view(void)
+{
+    static BOOL done;
+    const char *env;
+
+    if (done || !overlay_run_in_mode) return;
+    done = TRUE;
+    if ((env = getenv("WINE_STEAM_OVERLAY_ANNOUNCE")) && !atoi(env)) return;
+    overlay_run_in_mode(CFSTR("WineSteamOverlayStart"), 0, false);
+}
+
+
+#endif
 /***********************************************************************
  *              run_cocoa_app
  *
@@ -68,6 +167,13 @@ static void run_cocoa_app(void* info)
 
     @autoreleasepool
     {
+#if defined(__APPLE__) && defined(__aarch64__)
+        if (startup_info->overlay)
+        {
+            if (!NSApp) load_overlay(startup_info->overlay);
+            else snprintf(overlay_result.error, sizeof(overlay_result.error), "the application object was made before it");
+        }
+#endif
         if (!NSApp)
         {
             [WineApplication sharedApplication];
@@ -108,7 +214,11 @@ static void run_cocoa_app(void* info)
  *
  * Returns 0 on success, non-zero on failure.
  */
+#if defined(__APPLE__) && defined(__aarch64__)
+int macdrv_start_cocoa_app(unsigned long long tickcount, const char *overlay, struct macdrv_overlay_result *result)
+#else
 int macdrv_start_cocoa_app(unsigned long long tickcount)
+#endif
 {
 @autoreleasepool
 {
@@ -129,6 +239,9 @@ int macdrv_start_cocoa_app(unsigned long long tickcount)
     startup_info.lock = [[NSConditionLock alloc] initWithCondition:COCOA_APP_NOT_RUNNING];
     startup_info.tickcount = tickcount;
     startup_info.success = FALSE;
+#if defined(__APPLE__) && defined(__aarch64__)
+    startup_info.overlay = overlay;
+#endif
 
     mach_timebase_info(&mach_timebase);
     startup_info.uptime_ns = uptime_mach * mach_timebase.numer / mach_timebase.denom;
@@ -149,6 +262,9 @@ int macdrv_start_cocoa_app(unsigned long long tickcount)
         {
             [startup_info.lock unlock];
             ret = !startup_info.success;
+#if defined(__APPLE__) && defined(__aarch64__)
+            if (result) *result = overlay_result;
+#endif
         }
     }
 

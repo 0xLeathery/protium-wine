@@ -23,6 +23,14 @@
 #import "cocoa_event.h"
 #import "cocoa_window.h"
 
+#if defined(__APPLE__) && defined(__aarch64__)
+/* In a process that carries Steam's overlay library, these two calls go to what the library
+ * replaces them with (cocoa_main.m): it frees the pointer while its overlay is open, and has to
+ * know what the game last asked for to put that back. */
+#define CGAssociateMouseAndMouseCursorPosition(connected) macdrv_associate_mouse(connected)
+#define CGWarpMouseCursorPosition(point) macdrv_warp_mouse(point)
+
+#endif
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
 

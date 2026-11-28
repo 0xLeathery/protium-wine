@@ -3996,6 +3996,9 @@ macdrv_metal_view macdrv_view_create_metal_view(macdrv_view v, macdrv_metal_devi
     __block WineMetalView *metalView;
 
     OnMainThread(^{
+#if defined(__APPLE__) && defined(__aarch64__)
+        macdrv_overlay_first_view();
+#endif
         metalView = [view newMetalViewWithDevice:device];
     });
 

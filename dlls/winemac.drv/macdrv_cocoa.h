@@ -199,7 +199,24 @@ static inline CGPoint cgpoint_win_from_mac(CGPoint point)
     return point;
 }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+/* Steam's overlay library (see cocoa_main.m): what became of loading it */
+struct macdrv_overlay_result
+{
+    int  loaded;        /* the library is in the process */
+    int  hooks;         /* how many of the three functions it replaces were found */
+    int  ms;            /* how long the load took */
+    char error[256];    /* why it is not loaded */
+};
+/* overlay: the path of the library when this process is to carry it, or NULL */
+extern int macdrv_start_cocoa_app(unsigned long long tickcount, const char *overlay,
+                                  struct macdrv_overlay_result *result);
+extern CGError (*macdrv_associate_mouse)(boolean_t connected);
+extern CGError (*macdrv_warp_mouse)(CGPoint point);
+extern void macdrv_overlay_first_view(void);
+#else
 extern int macdrv_start_cocoa_app(unsigned long long tickcount);
+#endif
 extern void macdrv_window_rejected_focus(const struct macdrv_event *event);
 extern void macdrv_beep(void);
 extern void macdrv_set_application_icon(CFArrayRef images);
