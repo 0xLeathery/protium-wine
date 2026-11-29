@@ -274,6 +274,45 @@ static void apply_thread_priority( struct thread *thread )
 #elif defined(__APPLE__)
 static unsigned int mach_ticks_per_second;
 
+#ifdef __aarch64__
+/* The server's own priority.
+ *
+ * The server answers every thread of every process, and those it keeps waiting are often of
+ * higher priority than a thread has by default: apply_thread_priority() below puts a program's
+ * threads above the default as Windows asks, into the fixed and the realtime bands for the
+ * time-critical ones. Left at the default, the server is the last to get a core when the
+ * machine is busy. In The Last of Us Part II building its shaders, a half minute's 61037
+ * requests kept the game's threads waiting 27 s in all for 0.8 s of the server's work.
+ *
+ * So the server runs as its clients' time-critical threads do: at a fixed priority well above
+ * the default, and in the realtime band for as long as it keeps to short bursts, which is all
+ * it normally does (a request takes it some tens of microseconds). When it works longer, as
+ * when it saves the registry, the scheduler takes it out of the realtime band for a while and
+ * it is at the fixed priority. WINESERVER_PRIORITY=0 leaves the server at the default. */
+static void raise_server_priority(void)
+{
+    struct thread_extended_policy extended;
+    struct thread_precedence_policy precedence;
+    struct thread_time_constraint_policy realtime;
+    const char *env = getenv( "WINESERVER_PRIORITY" );
+    mach_port_t self;
+
+    if (env && !atoi( env )) return;
+    self = mach_thread_self();
+    extended.timeshare = 0;
+    precedence.importance = 32;     /* what a time-critical thread gets, see get_mach_importance() */
+    thread_policy_set( self, THREAD_EXTENDED_POLICY, (thread_policy_t)&extended, THREAD_EXTENDED_POLICY_COUNT );
+    thread_policy_set( self, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&precedence, THREAD_PRECEDENCE_POLICY_COUNT );
+    realtime.period = 0;
+    realtime.computation = mach_ticks_per_second / 4000;    /* a quarter of a millisecond of work */
+    realtime.constraint = mach_ticks_per_second / 1000;     /* done within a millisecond */
+    realtime.preemptible = 1;
+    thread_policy_set( self, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&realtime,
+                       THREAD_TIME_CONSTRAINT_POLICY_COUNT );
+    mach_port_deallocate( mach_task_self(), self );
+}
+#endif
+
 void init_threading(void)
 {
     struct mach_timebase_info tb_info;
@@ -286,6 +325,9 @@ void init_threading(void)
         const unsigned int best_guess = 24000000U;
         mach_ticks_per_second = best_guess;
     }
+#ifdef __aarch64__
+    raise_server_priority();
+#endif
 }
 
 static int get_mach_importance( int effective_priority )
