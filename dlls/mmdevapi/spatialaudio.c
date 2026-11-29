@@ -248,14 +248,30 @@ static HRESULT WINAPI SAO_SetPosition(ISpatialAudioObject *iface, float x,
         float y, float z)
 {
     SpatialAudioObjectImpl *This = impl_from_ISpatialAudioObject(iface);
+#ifdef WINE_MACOS_AARCH64
+    /* said once, as SAO_SetVolume is */
+    static LONG said;
+    if (!InterlockedExchange(&said, 1)) FIXME("(%p)->(%f, %f, %f)\n", This, x, y, z);
+    else TRACE("(%p)->(%f, %f, %f)\n", This, x, y, z);
+#else
     FIXME("(%p)->(%f, %f, %f)\n", This, x, y, z);
+#endif
     return E_NOTIMPL;
 }
 
 static HRESULT WINAPI SAO_SetVolume(ISpatialAudioObject *iface, float vol)
 {
     SpatialAudioObjectImpl *This = impl_from_ISpatialAudioObject(iface);
+#ifdef WINE_MACOS_AARCH64
+    /* Said once. A game calls this for every audio object on every pass (The Last of Us
+     * Part II about 1400 times a second), and every line is a write to the log from the
+     * thread that feeds the sound. */
+    static LONG said;
+    if (!InterlockedExchange(&said, 1)) FIXME("(%p)->(%f)\n", This, vol);
+    else TRACE("(%p)->(%f)\n", This, vol);
+#else
     FIXME("(%p)->(%f)\n", This, vol);
+#endif
     return E_NOTIMPL;
 }
 
