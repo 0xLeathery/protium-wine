@@ -1253,6 +1253,9 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
             addr_size = max( 0, async->addr_len );
             async_size = offsetof( struct async_send_ioctl, iov[1] ) + data_size + addr_size
                          + sizeof(IO_STATUS_BLOCK) + sizeof(IO_STATUS_BLOCK32);
+#ifdef __APPLE__
+            async_size += sizeof(void *) - 1; /* to align the status blocks, see below */
+#endif
             if (!(rem_async = (struct async_send_ioctl *)alloc_fileio( async_size, async_send_proc, handle )))
             {
                 status = STATUS_NO_MEMORY;
@@ -1274,6 +1277,14 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
                 memcpy( p, async->addr, addr_size );
                 rem_async->addr = (const struct WS_sockaddr *)p;
                 p += addr_size;
+#ifdef __APPLE__
+                /* The status blocks come after the data, whose length is any number, and
+                 * set_async_iosb() writes the status with a store-release: on arm64 that
+                 * faults at an address that is not aligned, and the thread that sent is gone
+                 * (the Rockstar launcher's, uploading a save: nothing of it reached its
+                 * servers after that, and the game never got its sign-in ticket). */
+                p = (char *)(((ULONG_PTR)p + sizeof(void *) - 1) & ~(ULONG_PTR)(sizeof(void *) - 1));
+#endif
                 rem_async->addr_len = async->addr_len;
                 rem_async->iov_cursor = 0;
                 rem_async->sent_len = 0;
