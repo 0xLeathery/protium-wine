@@ -27,6 +27,7 @@
 #include <pthread.h>
 #include <dlfcn.h>
 #include <unistd.h>
+#include <time.h>
 
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
@@ -2455,6 +2456,235 @@ static int check_drawable_format_for_context(void)
     return cached;
 }
 
+#ifdef __APPLE__
+/* What an OpenGL program does, said in the log for whoever reads it afterwards: which contexts it
+ * asked for and whether it got them, what draws for it, and, every half minute, how long its
+ * frames take (from one swap of a window's buffers to the next) and how long the swap itself.
+ * The frame lines read like those of a Vulkan program (vulkan.c) and of DXMT for Direct3D 11.
+ * Two clock reads and a few additions per swap. */
+#define GL_FRAME_STEPS 400 /* of half a millisecond, up to 200 ms */
+#define GL_SLOW_FRAMES 24
+
+static pthread_mutex_t gl_stats_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct
+{
+    UINT steps[GL_FRAME_STEPS];
+    UINT64 count, slow, last_ns, said_ns, total_ns, worst_ns;
+    UINT64 window_frames, window_swap_ns;
+    UINT window_slow_count;
+    struct { float at_s, ms; } window_slow[GL_SLOW_FRAMES];
+} gl_stats;
+
+static UINT64 gl_stats_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    return (UINT64)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+/* "<program>, HH:MM:SS", as the lines of vulkan.c have it */
+static void gl_stats_head( char *head, size_t size )
+{
+    const WCHAR *path = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer, *p;
+    time_t now = time( NULL );
+    char name[64], clock_text[16];
+    struct tm tm;
+    UINT i = 0;
+
+    if (path)
+    {
+        for (p = path; *p; p++) if (*p == '\\' || *p == '/') path = p + 1;
+        for (p = path; *p && i < sizeof(name) - 1; p++) name[i++] = *p < 0x80 ? *p : '?';
+    }
+    if (!i) name[i++] = '?';
+    name[i] = 0;
+    if (localtime_r( &now, &tm ) && strftime( clock_text, sizeof(clock_text), "%H:%M:%S", &tm ))
+        snprintf( head, size, "%s, %s", name, clock_text );
+    else
+        snprintf( head, size, "%s", name );
+}
+
+/* the frame time that the given share of the frames stayed under, in milliseconds */
+static double gl_frame_time_at( double share )
+{
+    UINT64 wanted = (UINT64)(gl_stats.count * share), seen = 0;
+    UINT i;
+
+    for (i = 0; i < GL_FRAME_STEPS; i++)
+    {
+        seen += gl_stats.steps[i];
+        if (seen > wanted) return i == GL_FRAME_STEPS - 1 ? gl_stats.worst_ns / 1e6 : (i + 1) / 2.0;
+    }
+    return gl_stats.worst_ns / 1e6;
+}
+
+/* gl_stats_lock held */
+static void say_gl_frames(void)
+{
+    char text[800], name[96];
+    int used;
+    UINT i;
+
+    gl_stats_head( name, sizeof(name) );
+    MESSAGE( "OpenGL: frame times (%s): %llu frames in %llu s, median %.1f ms, 95%% %.1f ms, 99%% %.1f ms, "
+             "worst %.1f ms, %llu over 50 ms\n", name, (unsigned long long)gl_stats.count,
+             (unsigned long long)(gl_stats.total_ns / 1000000000), gl_frame_time_at( 0.50 ), gl_frame_time_at( 0.95 ),
+             gl_frame_time_at( 0.99 ), gl_stats.worst_ns / 1e6, (unsigned long long)gl_stats.slow );
+
+    used = snprintf( text, sizeof(text), "OpenGL: the last 30 s (%s): %llu frames, %u over 50 ms", name,
+                     (unsigned long long)gl_stats.window_frames, gl_stats.window_slow_count );
+    for (i = 0; i < min( gl_stats.window_slow_count, GL_SLOW_FRAMES ) && used < (int)sizeof(text) - 32; i++)
+        used += snprintf( text + used, sizeof(text) - used, "%s%.1f s (%.0f ms)", i ? ", " : ": at ",
+                          gl_stats.window_slow[i].at_s, gl_stats.window_slow[i].ms );
+    MESSAGE( "%s\n", text );
+
+    if (gl_stats.window_frames)
+        MESSAGE( "OpenGL: a frame of the last 30 s (%s): swap %.2f ms\n", name,
+                 gl_stats.window_swap_ns / 1e6 / gl_stats.window_frames );
+    gl_stats.window_frames = 0;
+    gl_stats.window_swap_ns = 0;
+    gl_stats.window_slow_count = 0;
+}
+
+/* a window's buffers were swapped, which took swap_ns */
+static void note_gl_frame( UINT64 swap_ns )
+{
+    UINT64 now;
+
+    /* the clock is read with the lock held, as in vulkan.c: a frame is never of a negative time */
+    pthread_mutex_lock( &gl_stats_lock );
+    now = gl_stats_now_ns();
+    if (gl_stats.last_ns)
+    {
+        UINT64 ns = now - gl_stats.last_ns;
+
+        gl_stats.steps[min( ns / 500000, GL_FRAME_STEPS - 1 )]++;
+        gl_stats.count++;
+        gl_stats.total_ns += ns;
+        gl_stats.window_frames++;
+        gl_stats.window_swap_ns += swap_ns;
+        if (ns > 50000000)
+        {
+            gl_stats.slow++;
+            if (gl_stats.window_slow_count < GL_SLOW_FRAMES)
+            {
+                gl_stats.window_slow[gl_stats.window_slow_count].at_s = (now - gl_stats.said_ns) / 1e9;
+                gl_stats.window_slow[gl_stats.window_slow_count].ms = ns / 1e6;
+            }
+            gl_stats.window_slow_count++;
+        }
+        if (ns > gl_stats.worst_ns) gl_stats.worst_ns = ns;
+    }
+    if (!gl_stats.said_ns) gl_stats.said_ns = now;
+    gl_stats.last_ns = now;
+    if (now - gl_stats.said_ns >= 30000000000ull)
+    {
+        gl_stats.said_ns = now;
+        say_gl_frames();
+    }
+    pthread_mutex_unlock( &gl_stats_lock );
+}
+
+/* The run's lines also when the program ends from its own menu, which deletes its contexts; the
+ * time until the next context's first swap is no frame's. */
+static void note_gl_context_gone(void)
+{
+    pthread_mutex_lock( &gl_stats_lock );
+    if (gl_stats.window_frames)
+    {
+        say_gl_frames();
+        gl_stats.said_ns = gl_stats_now_ns();
+    }
+    gl_stats.last_ns = 0;
+    pthread_mutex_unlock( &gl_stats_lock );
+}
+
+/* Which context the program asked for and whether there is one: each kind once. What a game
+ * needs of OpenGL is the first thing to know when it does not start. */
+static void say_gl_context_asked( const int *attribs, BOOL made )
+{
+    static UINT said[8][3], said_count;
+    int major = 0, minor = 0, profile = 0, flags = 0, used;
+    BOOL versioned = FALSE;
+    char text[160], name[96];
+    UINT i, key[3];
+
+    for (; attribs && attribs[0]; attribs += 2)
+    {
+        if (attribs[0] == WGL_CONTEXT_MAJOR_VERSION_ARB) { major = attribs[1]; versioned = TRUE; }
+        if (attribs[0] == WGL_CONTEXT_MINOR_VERSION_ARB) minor = attribs[1];
+        if (attribs[0] == WGL_CONTEXT_PROFILE_MASK_ARB) profile = attribs[1];
+        if (attribs[0] == WGL_CONTEXT_FLAGS_ARB) flags = attribs[1];
+    }
+    key[0] = versioned ? 0x10000 | (major << 8) | (minor & 0xff) : 0;
+    key[1] = (profile & 0xff) | ((flags & 0xff) << 8);
+    key[2] = made;
+
+    pthread_mutex_lock( &gl_stats_lock );
+    for (i = 0; i < said_count; i++) if (!memcmp( said[i], key, sizeof(key) )) break;
+    if (i < said_count || said_count == ARRAY_SIZE(said))
+    {
+        pthread_mutex_unlock( &gl_stats_lock );
+        return;
+    }
+    memcpy( said[said_count++], key, sizeof(key) );
+    pthread_mutex_unlock( &gl_stats_lock );
+
+    if (versioned) used = snprintf( text, sizeof(text), "OpenGL %d.%d", major, minor );
+    else used = snprintf( text, sizeof(text), "no version in particular" );
+    if (profile & WGL_CONTEXT_CORE_PROFILE_BIT_ARB) used += snprintf( text + used, sizeof(text) - used, ", core profile" );
+    if (profile & WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB) used += snprintf( text + used, sizeof(text) - used, ", compatibility profile" );
+    if (profile & WGL_CONTEXT_ES2_PROFILE_BIT_EXT) used += snprintf( text + used, sizeof(text) - used, ", ES profile" );
+    if (flags & WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB) used += snprintf( text + used, sizeof(text) - used, ", forward compatible" );
+    if (flags & WGL_CONTEXT_DEBUG_BIT_ARB) snprintf( text + used, sizeof(text) - used, ", debug" );
+    gl_stats_head( name, sizeof(name) );
+    MESSAGE( "OpenGL: context (%s): the program asked for %s: %s\n", name, text, made ? "made" : "refused" );
+}
+
+/* What draws for a context that was made current: each renderer and version once. */
+static void say_gl_renderer( const struct wgl_context *context )
+{
+    static struct { const void *context, *driver; } seen[8];
+    static char said[4][200];
+    static UINT seen_next, said_count;
+    const char *renderer, *version;
+    char text[200], name[96];
+    UINT i;
+
+    /* asked of the driver for a context not seen before only: with Mesa the question waits for
+     * the thread that draws */
+    for (i = 0; i < ARRAY_SIZE(seen); i++)
+        if (seen[i].context == context && seen[i].driver == context->driver_private) return;
+    seen[seen_next].context = context;
+    seen[seen_next].driver = context->driver_private;
+    seen_next = (seen_next + 1) % ARRAY_SIZE(seen);
+
+    renderer = (const char *)display_funcs.p_glGetString( GL_RENDERER );
+    version = (const char *)display_funcs.p_glGetString( GL_VERSION );
+    if (!renderer || !version) return;
+    snprintf( text, sizeof(text), "%s, OpenGL %s", renderer, version );
+
+    pthread_mutex_lock( &gl_stats_lock );
+    for (i = 0; i < said_count; i++) if (!strcmp( said[i], text )) break;
+    if (i < said_count || said_count == ARRAY_SIZE(said))
+    {
+        pthread_mutex_unlock( &gl_stats_lock );
+        return;
+    }
+    strcpy( said[said_count++], text );
+    pthread_mutex_unlock( &gl_stats_lock );
+
+    gl_stats_head( name, sizeof(name) );
+    MESSAGE( "OpenGL: draws with (%s): %s\n", name, text );
+}
+#else
+static UINT64 gl_stats_now_ns(void) { return 0; }
+static void note_gl_frame( UINT64 swap_ns ) {}
+static void note_gl_context_gone(void) {}
+static void say_gl_context_asked( const int *attribs, BOOL made ) {}
+static void say_gl_renderer( const struct wgl_context *context ) {}
+#endif
+
 static BOOL win32u_wglMakeContextCurrentARB( HDC draw_hdc, HDC read_hdc, struct wgl_context *context )
 {
     struct wgl_context *prev_context = NtCurrentTeb()->glContext;
@@ -2499,6 +2729,7 @@ static BOOL win32u_wglMakeContextCurrentARB( HDC draw_hdc, HDC read_hdc, struct 
     if (!context_sync_drawables( context, draw_hdc, read_hdc )) return FALSE;
     NtCurrentTeb()->glContext = context;
     if (created) flush_memory_dc( context, draw_hdc, TRUE, NULL );
+    say_gl_renderer( context );
 
     return TRUE;
 }
@@ -2956,7 +3187,11 @@ static BOOL win32u_wgl_context_reset( struct wgl_context *context, HDC hdc, stru
     memset( &context->last_framebuffer, 0, sizeof(context->last_framebuffer) );
     context->gamma_program = 0;
     context->gamma_ramp = 0;
-    if (!hdc) return TRUE;
+    if (!hdc)
+    {
+        note_gl_context_gone();
+        return TRUE;
+    }
 
     if ((format = get_dc_pixel_format( hdc )) <= 0 &&
         (format = get_window_pixel_format( NtUserWindowFromDC( hdc ) )) <= 0)
@@ -2969,8 +3204,10 @@ static BOOL win32u_wgl_context_reset( struct wgl_context *context, HDC hdc, stru
     if (!driver_funcs->p_context_create( format, share_private, attribs, &context->driver_private ))
     {
         WARN( "Failed to create driver context for context %p\n", context );
+        say_gl_context_asked( attribs, FALSE );
         return FALSE;
     }
+    say_gl_context_asked( attribs, TRUE );
     context->format = format;
     context_share_init( context, share );
 
@@ -3020,11 +3257,13 @@ static BOOL win32u_wglSwapBuffers( HDC hdc )
     struct wgl_context *context = NtCurrentTeb()->glContext;
     const struct opengl_funcs *funcs = &display_funcs;
     struct opengl_drawable *draw;
+    UINT64 start;
     int interval;
     HWND hwnd;
     BOOL ret;
 
     if (!(hwnd = NtUserWindowFromDC( hdc ))) return flush_memory_pbuffer( funcs->p_glFlush );
+    start = gl_stats_now_ns();
 
     interval = get_window_swap_interval( hwnd );
 
@@ -3038,6 +3277,7 @@ static BOOL win32u_wglSwapBuffers( HDC hdc )
     opengl_drawable_flush( draw, interval, 0 );
     ret = opengl_drawable_swap( draw );
     opengl_drawable_release( draw );
+    note_gl_frame( gl_stats_now_ns() - start );
 
     return ret;
 }
