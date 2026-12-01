@@ -2592,6 +2592,7 @@ static const char *macdrv_init_wgl_extensions(struct opengl_funcs *funcs)
     return gl_info.wglExtensions;
 }
 
+#ifdef __APPLE__
 /* OpenGL through win32u's EGL driver, on Mesa's EGL with Zink and a Vulkan driver. win32u's
  * functions are kept and a window's surface is made here: Mesa's surfaceless platform makes
  * an EGL window surface from a CAMetalLayer, and the layer is the one a Vulkan surface gets
@@ -2684,6 +2685,7 @@ err:
     return FALSE;
 }
 
+#endif /* __APPLE__ */
 /**********************************************************************
  *              macdrv_OpenGLInit
  */
@@ -2698,6 +2700,7 @@ UINT macdrv_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, co
     }
     funcs = opengl_funcs;
 
+#ifdef __APPLE__
     /* win32u has opened an EGL library (WINE_USE_EGL=1) and set its own driver up on it: leave
      * OpenGL to that one, with a window's surface made here. macOS's OpenGL gives 2.1 with the
      * compatibility profile; Mesa's EGL on Zink and a Vulkan driver gives 4.6. */
@@ -2711,6 +2714,7 @@ UINT macdrv_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, co
         return STATUS_SUCCESS;
     }
 
+#endif
     opengl_handle = dlopen("/System/Library/Frameworks/OpenGL.framework/OpenGL", RTLD_LAZY|RTLD_LOCAL|RTLD_NOLOAD);
     if (!opengl_handle)
     {

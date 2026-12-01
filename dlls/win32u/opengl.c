@@ -27,7 +27,9 @@
 #include <pthread.h>
 #include <dlfcn.h>
 #include <unistd.h>
+#ifdef __APPLE__
 #include <time.h>
+#endif
 
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
@@ -1402,10 +1404,14 @@ static BOOL egldrv_make_current( struct opengl_drawable *draw, struct opengl_dra
 
     TRACE( "draw %s, read %s, context %p\n", debugstr_opengl_drawable( draw ), debugstr_opengl_drawable( read ), context );
 
+#ifdef __APPLE__
     /* a framebuffer surface without a target has no EGL surface: the context is then made
      * current without one (EGL_KHR_surfaceless_context) and draws into the framebuffer object */
     return funcs->p_eglMakeCurrent( egl->display, context && draw ? draw->surface : EGL_NO_SURFACE,
                                     context && read ? read->surface : EGL_NO_SURFACE, context );
+#else
+    return funcs->p_eglMakeCurrent( egl->display, context ? draw->surface : EGL_NO_SURFACE, context ? read->surface : EGL_NO_SURFACE, context );
+#endif
 }
 
 static void egldrv_pbuffer_destroy( struct opengl_drawable *drawable )
@@ -2677,14 +2683,8 @@ static void say_gl_renderer( const struct wgl_context *context )
     gl_stats_head( name, sizeof(name) );
     MESSAGE( "OpenGL: draws with (%s): %s\n", name, text );
 }
-#else
-static UINT64 gl_stats_now_ns(void) { return 0; }
-static void note_gl_frame( UINT64 swap_ns ) {}
-static void note_gl_context_gone(void) {}
-static void say_gl_context_asked( const int *attribs, BOOL made ) {}
-static void say_gl_renderer( const struct wgl_context *context ) {}
-#endif
 
+#endif
 static BOOL win32u_wglMakeContextCurrentARB( HDC draw_hdc, HDC read_hdc, struct wgl_context *context )
 {
     struct wgl_context *prev_context = NtCurrentTeb()->glContext;
@@ -2729,7 +2729,9 @@ static BOOL win32u_wglMakeContextCurrentARB( HDC draw_hdc, HDC read_hdc, struct 
     if (!context_sync_drawables( context, draw_hdc, read_hdc )) return FALSE;
     NtCurrentTeb()->glContext = context;
     if (created) flush_memory_dc( context, draw_hdc, TRUE, NULL );
+#ifdef __APPLE__
     say_gl_renderer( context );
+#endif
 
     return TRUE;
 }
@@ -3187,11 +3189,10 @@ static BOOL win32u_wgl_context_reset( struct wgl_context *context, HDC hdc, stru
     memset( &context->last_framebuffer, 0, sizeof(context->last_framebuffer) );
     context->gamma_program = 0;
     context->gamma_ramp = 0;
-    if (!hdc)
-    {
-        note_gl_context_gone();
-        return TRUE;
-    }
+#ifdef __APPLE__
+    if (!hdc) note_gl_context_gone();
+#endif
+    if (!hdc) return TRUE;
 
     if ((format = get_dc_pixel_format( hdc )) <= 0 &&
         (format = get_window_pixel_format( NtUserWindowFromDC( hdc ) )) <= 0)
@@ -3204,10 +3205,14 @@ static BOOL win32u_wgl_context_reset( struct wgl_context *context, HDC hdc, stru
     if (!driver_funcs->p_context_create( format, share_private, attribs, &context->driver_private ))
     {
         WARN( "Failed to create driver context for context %p\n", context );
+#ifdef __APPLE__
         say_gl_context_asked( attribs, FALSE );
+#endif
         return FALSE;
     }
+#ifdef __APPLE__
     say_gl_context_asked( attribs, TRUE );
+#endif
     context->format = format;
     context_share_init( context, share );
 
@@ -3257,13 +3262,17 @@ static BOOL win32u_wglSwapBuffers( HDC hdc )
     struct wgl_context *context = NtCurrentTeb()->glContext;
     const struct opengl_funcs *funcs = &display_funcs;
     struct opengl_drawable *draw;
+#ifdef __APPLE__
     UINT64 start;
+#endif
     int interval;
     HWND hwnd;
     BOOL ret;
 
     if (!(hwnd = NtUserWindowFromDC( hdc ))) return flush_memory_pbuffer( funcs->p_glFlush );
+#ifdef __APPLE__
     start = gl_stats_now_ns();
+#endif
 
     interval = get_window_swap_interval( hwnd );
 
@@ -3277,7 +3286,9 @@ static BOOL win32u_wglSwapBuffers( HDC hdc )
     opengl_drawable_flush( draw, interval, 0 );
     ret = opengl_drawable_swap( draw );
     opengl_drawable_release( draw );
+#ifdef __APPLE__
     note_gl_frame( gl_stats_now_ns() - start );
+#endif
 
     return ret;
 }

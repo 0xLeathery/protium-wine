@@ -39,7 +39,9 @@
 #endif
 #include <signal.h>
 #include <stdarg.h>
+#ifdef __APPLE__
 #include <limits.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

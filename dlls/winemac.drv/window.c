@@ -1154,12 +1154,20 @@ struct macdrv_client_surface *macdrv_client_surface_create(HWND hwnd)
     NtUserGetClientRect(hwnd, &rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
     NtUserMapWindowPoints(hwnd, toplevel, (POINT *)&rect, 2, NtUserGetWinMonitorDpi(toplevel, MDT_RAW_DPI));
 
+#ifdef __APPLE__
+    /* the new surface is looked at before it is used */
     if (!(surface = client_surface_create(sizeof(*surface), &macdrv_client_surface_funcs, hwnd))) return NULL;
+#else
+    surface = client_surface_create(sizeof(*surface), &macdrv_client_surface_funcs, hwnd);
+#endif
     surface->cocoa_view = macdrv_create_view(cgrect_from_rect(rect));
     macdrv_set_view_hidden(surface->cocoa_view, TRUE);
 
-    macdrv_client_surface_update(&surface->client);
-    macdrv_client_surface_present(&surface->client, 0);
+    if (surface)
+    {
+        macdrv_client_surface_update(&surface->client);
+        macdrv_client_surface_present(&surface->client, 0);
+    }
 
     return surface;
 }
