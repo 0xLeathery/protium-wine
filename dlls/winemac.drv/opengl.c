@@ -2606,6 +2606,15 @@ UINT macdrv_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, co
     }
     funcs = opengl_funcs;
 
+    /* win32u has opened an EGL library (WINE_USE_EGL=1) and set its own driver up on it: leave
+     * OpenGL to that one. macOS's OpenGL gives 2.1 with the compatibility profile; Mesa's EGL on
+     * Zink and a Vulkan driver gives 4.6. */
+    if (opengl_funcs->egl_handle)
+    {
+        TRACE("EGL is in use, macOS's OpenGL is left out\n");
+        return STATUS_NOT_SUPPORTED;
+    }
+
     opengl_handle = dlopen("/System/Library/Frameworks/OpenGL.framework/OpenGL", RTLD_LAZY|RTLD_LOCAL|RTLD_NOLOAD);
     if (!opengl_handle)
     {
