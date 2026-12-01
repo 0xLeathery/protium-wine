@@ -39,6 +39,7 @@
 #endif
 #include <signal.h>
 #include <stdarg.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1757,6 +1758,9 @@ static void process_stats_say( BOOL exiting )
     struct timespec cpu0, cpu1;
     UINT64 now = mach_absolute_time(), cpu, ptime, runnable, server_cpu = 0;
     double window, used, waiting;
+    /* the system counts a process's calls in 32 bits and stops at the top: a game that makes a
+     * few million a second is there within minutes, and its counts read 0 from then on */
+    static const char full[] = " (the system's count is full)";
     char line[1536], clock_text[16] = "", top[256], fex[200];
     UINT64 calls, call_ticks, n[PROCESS_STATS_KINDS], ticks[PROCESS_STATS_KINDS];
     int i;
@@ -1792,7 +1796,7 @@ static void process_stats_say( BOOL exiting )
     clock_gettime( CLOCK_THREAD_CPUTIME_ID, &cpu1 );
     len = snprintf( line, sizeof(line),
                     "Process: the last %.0f s (%s, pid %d, %s%s): cpu %.2f s, P cores %.0f%%, waiting for a core "
-                    "%.2f s, ipc %.2f, threads %d, switches %d, faults %d, syscalls %d, mach calls %d; memory: "
+                    "%.2f s, ipc %.2f, threads %d, switches %d, faults %d, syscalls %d%s, mach calls %d%s; memory: "
                     "%llu MB, compressed %llu MB, graphics %llu MB, page-ins %llu, read %llu MB, pressure %d, "
                     "thermal %d; wineserver: calls %llu %.3f s (%s), waits %llu %.2f s, its cpu %.2f s; waits: fsync "
                     "%llu %.2f s, by address %llu %.2f s, sleeps %llu %.2f s, yields %llu %.3f s%s; recorder %lld us\n",
@@ -1802,7 +1806,8 @@ static void process_stats_say( BOOL exiting )
                     ri.ri_cycles > process_stats_last.cycles ?
                         (double)(ri.ri_instructions - process_stats_last.instructions) / (ri.ri_cycles - process_stats_last.cycles) : 0.0,
                     ti.pti_threadnum, ti.pti_csw - process_stats_last.switches, ti.pti_faults - process_stats_last.faults,
-                    ti.pti_syscalls_unix - process_stats_last.syscalls, ti.pti_syscalls_mach - process_stats_last.mach_calls,
+                    ti.pti_syscalls_unix - process_stats_last.syscalls, ti.pti_syscalls_unix == INT_MAX ? full : "",
+                    ti.pti_syscalls_mach - process_stats_last.mach_calls, ti.pti_syscalls_mach == INT_MAX ? full : "",
                     (unsigned long long)(vm.phys_footprint >> 20), (unsigned long long)(vm.compressed >> 20),
                     (unsigned long long)(vm.ledger_tag_graphics_footprint >> 20),
                     (unsigned long long)(ri.ri_pageins - process_stats_last.pageins),
