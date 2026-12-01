@@ -1401,7 +1401,10 @@ static BOOL egldrv_make_current( struct opengl_drawable *draw, struct opengl_dra
 
     TRACE( "draw %s, read %s, context %p\n", debugstr_opengl_drawable( draw ), debugstr_opengl_drawable( read ), context );
 
-    return funcs->p_eglMakeCurrent( egl->display, context ? draw->surface : EGL_NO_SURFACE, context ? read->surface : EGL_NO_SURFACE, context );
+    /* a framebuffer surface without a target has no EGL surface: the context is then made
+     * current without one (EGL_KHR_surfaceless_context) and draws into the framebuffer object */
+    return funcs->p_eglMakeCurrent( egl->display, context && draw ? draw->surface : EGL_NO_SURFACE,
+                                    context && read ? read->surface : EGL_NO_SURFACE, context );
 }
 
 static void egldrv_pbuffer_destroy( struct opengl_drawable *drawable )
