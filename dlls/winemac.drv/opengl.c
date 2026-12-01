@@ -2592,6 +2592,98 @@ static const char *macdrv_init_wgl_extensions(struct opengl_funcs *funcs)
     return gl_info.wglExtensions;
 }
 
+/* OpenGL through win32u's EGL driver, on Mesa's EGL with Zink and a Vulkan driver. win32u's
+ * functions are kept and a window's surface is made here: Mesa's surfaceless platform makes
+ * an EGL window surface from a CAMetalLayer, and the layer is the one a Vulkan surface gets
+ * (vulkan.c), in the view of the window's client area. Mesa reads the layer's size itself,
+ * when the surface is made and after each swap, and the view follows the window through the
+ * client surface, so there is nothing to resize here. */
+static struct opengl_driver_funcs macdrv_egl_driver_funcs;
+static struct egl_platform *macdrv_egl;
+
+static void macdrv_egl_init_egl_platform(struct egl_platform *platform)
+{
+    platform->type = EGL_PLATFORM_SURFACELESS_MESA;
+    platform->native_display = 0;
+    macdrv_egl = platform;
+}
+
+static void macdrv_egl_surface_destroy(struct opengl_drawable *base)
+{
+    /* win32u destroys the EGL surface, and the client surface releases the Metal view */
+    TRACE("drawable %s\n", debugstr_opengl_drawable(base));
+}
+
+static void macdrv_egl_surface_flush(struct opengl_drawable *base, UINT flags)
+{
+    TRACE("drawable %s, flags %#x\n", debugstr_opengl_drawable(base), flags);
+
+    if (flags & GL_FLUSH_INTERVAL) funcs->p_eglSwapInterval(macdrv_egl->display, abs(base->interval));
+}
+
+static BOOL macdrv_egl_surface_swap(struct opengl_drawable *base)
+{
+    TRACE("drawable %s\n", debugstr_opengl_drawable(base));
+
+    client_surface_present(base->client);
+    funcs->p_eglSwapBuffers(macdrv_egl->display, base->surface);
+    return TRUE;
+}
+
+static const struct opengl_drawable_funcs macdrv_egl_surface_funcs =
+{
+    .destroy = macdrv_egl_surface_destroy,
+    .flush = macdrv_egl_surface_flush,
+    .swap = macdrv_egl_surface_swap,
+};
+
+static BOOL macdrv_egl_surface_create(HWND hwnd, BOOL raw, int format, struct opengl_drawable **drawable)
+{
+    EGLConfig config = macdrv_egl->configs[(format - 1) % macdrv_egl->config_count];
+    EGLint attribs[4], *attrib = attribs;
+    struct opengl_drawable *previous, *gl;
+    struct macdrv_client_surface *client;
+
+    TRACE("hwnd %p, format %d, drawable %p\n", hwnd, format, drawable);
+
+    if ((previous = *drawable) && previous->format == format) return TRUE;
+
+    if (macdrv_egl->has_EGL_EXT_present_opaque)
+    {
+        *attrib++ = EGL_PRESENT_OPAQUE_EXT;
+        *attrib++ = EGL_TRUE;
+    }
+    *attrib++ = EGL_NONE;
+
+    if (!(client = macdrv_client_surface_create(hwnd))) return FALSE;
+    gl = opengl_drawable_create(sizeof(*gl), &macdrv_egl_surface_funcs, format, &client->client);
+    client_surface_release(&client->client);
+    if (!gl) return FALSE;
+    gl->buffer_map[0] = GL_BACK_LEFT;
+    gl->buffer_map[1] = GL_BACK_RIGHT;
+    gl->buffer_map[GL_FRONT - GL_FRONT_LEFT] = GL_BACK;
+    gl->buffer_map[GL_FRONT_AND_BACK - GL_FRONT_LEFT] = GL_BACK;
+
+    if (!(client->metal_device = macdrv_create_metal_device())) goto err;
+    if (!(client->metal_view = macdrv_view_create_metal_view(client->cocoa_view, client->metal_device))) goto err;
+    if (!(gl->surface = funcs->p_eglCreateWindowSurface(macdrv_egl->display, config,
+                                                        (EGLNativeWindowType)macdrv_view_get_metal_layer(client->metal_view), attribs)))
+    {
+        ERR("Failed to create an EGL surface on the Metal layer of window %p, error %#x\n", hwnd, funcs->p_eglGetError());
+        goto err;
+    }
+
+    TRACE("Created drawable %s with egl_surface %p\n", debugstr_opengl_drawable(gl), gl->surface);
+
+    if (previous) opengl_drawable_release(previous);
+    *drawable = gl;
+    return TRUE;
+
+err:
+    opengl_drawable_release(gl);
+    return FALSE;
+}
+
 /**********************************************************************
  *              macdrv_OpenGLInit
  */
@@ -2607,12 +2699,16 @@ UINT macdrv_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, co
     funcs = opengl_funcs;
 
     /* win32u has opened an EGL library (WINE_USE_EGL=1) and set its own driver up on it: leave
-     * OpenGL to that one. macOS's OpenGL gives 2.1 with the compatibility profile; Mesa's EGL on
-     * Zink and a Vulkan driver gives 4.6. */
+     * OpenGL to that one, with a window's surface made here. macOS's OpenGL gives 2.1 with the
+     * compatibility profile; Mesa's EGL on Zink and a Vulkan driver gives 4.6. */
     if (opengl_funcs->egl_handle)
     {
         TRACE("EGL is in use, macOS's OpenGL is left out\n");
-        return STATUS_NOT_SUPPORTED;
+        macdrv_egl_driver_funcs = **driver_funcs;
+        macdrv_egl_driver_funcs.p_init_egl_platform = macdrv_egl_init_egl_platform;
+        macdrv_egl_driver_funcs.p_surface_create = macdrv_egl_surface_create;
+        *driver_funcs = &macdrv_egl_driver_funcs;
+        return STATUS_SUCCESS;
     }
 
     opengl_handle = dlopen("/System/Library/Frameworks/OpenGL.framework/OpenGL", RTLD_LAZY|RTLD_LOCAL|RTLD_NOLOAD);
